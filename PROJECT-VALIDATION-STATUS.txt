@@ -1,0 +1,24 @@
+Validation status for this delivered archive
+============================================
+
+Completed:
+- Rebuilt the deliverable as a fresh project folder from the supplied source.
+- Included the full application source, routes, API handlers, database migration,
+  public assets, package manifest, and lockfile.
+- Scoped the lint command to app source files and configured global ignores for
+  generated Next.js output, dependencies, and TypeScript build cache files.
+- Updated the remaining reported page-level lint issues: internal navigation
+  now uses next/link, JSX apostrophes are escaped, and unused icon imports were
+  removed from the affected pages.
+- Kept .env.local, node_modules, .next, and .git out of the archive.
+- Added a reproducible npm ci-based GitHub Actions workflow.
+
+Not independently verified in this environment:
+- npm run lint, npm run typecheck, and npm run build have not been executed
+  against this final revision. Please run them on your Windows machine.
+- The two npm audit findings have not been changed; review them with npm audit
+  before considering npm audit fix. Avoid npm audit fix --force unless you
+  intentionally accept potentially breaking dependency upgrades.
+
+Please run npm run lint, npm run typecheck, and npm run build after extracting.
+Do not push to GitHub until all checks pass and you have manually tested the site.
