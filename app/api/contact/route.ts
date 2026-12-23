@@ -1,5 +1,4 @@
 
-
 import { NextResponse } from "next/server";
 import { neon } from "@neondatabase/serverless";
 
@@ -32,83 +31,13 @@ const allowedTopics = [
   "Not sure yet — need guidance",
 ];
 
-// In-memory rate limiter for local development.
-// Production requires Upstash Redis because serverless instances
-// do not share memory.
+// In-memory rate limiter.
+// Used when Upstash is not configured or unavailable.
 const attempts = new Map<string, number[]>();
 
-async function checkRateLimit(
+function checkMemoryRateLimit(
   key: string
-): Promise<"ok" | "limited" | "unavailable"> {
-  const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.replace(/\/$/, "");
-  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
-
-  // Production must have a shared rate limiter configured.
-  if (!redisUrl || !redisToken) {
-    if (process.env.NODE_ENV !== "development") {
-      console.error("Upstash rate limiter is not configured.");
-      return "unavailable";
-    }
-  }
-
-  // Use Upstash when valid credentials are available.
-  if (redisUrl && redisToken) {
-    try {
-      const redisKey = `paninilogic:contact:${key}`;
-      const headers = {
-        Authorization: `Bearer ${redisToken}`,
-      };
-
-      const response = await fetch(
-        `${redisUrl}/incr/${encodeURIComponent(redisKey)}`,
-        {
-          headers,
-          cache: "no-store",
-          signal: AbortSignal.timeout(3000),
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error(`Rate limiter returned ${response.status}`);
-      }
-
-      const count = Number((await response.json())?.result);
-
-      if (!Number.isFinite(count)) {
-        throw new Error("Invalid rate-limit response");
-      }
-
-      if (count === 1) {
-        const expiry = await fetch(
-          `${redisUrl}/expire/${encodeURIComponent(redisKey)}/${WINDOW_MS / 1000}`,
-          {
-            headers,
-            cache: "no-store",
-            signal: AbortSignal.timeout(3000),
-          }
-        );
-
-        if (!expiry.ok) {
-          throw new Error(`Rate-limit expiry returned ${expiry.status}`);
-        }
-      }
-
-      return count > LIMIT ? "limited" : "ok";
-    } catch (error) {
-      console.error("Shared contact rate limiter unavailable:", error);
-
-      // Never silently fall back to per-instance memory in production.
-      if (process.env.NODE_ENV !== "development") {
-        return "unavailable";
-      }
-
-      console.warn(
-        "Using local in-memory rate limiting for development."
-      );
-    }
-  }
-
-  // Local development fallback.
+): "ok" | "limited" {
   const now = Date.now();
 
   const recent = (attempts.get(key) || []).filter(
@@ -133,6 +62,85 @@ async function checkRateLimit(
   }
 
   return "ok";
+}
+
+// Upstash is optional.
+// If it is not configured or fails, use the in-memory fallback.
+async function checkRateLimit(
+  key: string
+): Promise<"ok" | "limited"> {
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.replace(/\/$/, "");
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  // Use Upstash only when both credentials are available.
+  if (redisUrl && redisToken) {
+    const redisKey = `paninilogic:contact:${key}`;
+
+    const headers = {
+      Authorization: `Bearer ${redisToken}`,
+    };
+
+    try {
+      const response = await fetch(
+        `${redisUrl}/incr/${encodeURIComponent(redisKey)}`,
+        {
+          headers,
+          cache: "no-store",
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(
+          `Rate limiter returned ${response.status}`
+        );
+      }
+
+      const count = Number((await response.json())?.result);
+
+      if (!Number.isFinite(count)) {
+        throw new Error("Invalid rate-limit response");
+      }
+
+      if (count === 1) {
+        const expiry = await fetch(
+          `${redisUrl}/expire/${encodeURIComponent(redisKey)}/${WINDOW_MS / 1000}`,
+          {
+            headers,
+            cache: "no-store",
+            signal: AbortSignal.timeout(3000),
+          }
+        );
+
+        if (!expiry.ok) {
+          // Best-effort cleanup if the expiry operation fails.
+          await fetch(
+            `${redisUrl}/del/${encodeURIComponent(redisKey)}`,
+            {
+              headers,
+              cache: "no-store",
+              signal: AbortSignal.timeout(2000),
+            }
+          ).catch(() => undefined);
+
+          throw new Error(
+            `Rate-limit expiry returned ${expiry.status}`
+          );
+        }
+      }
+
+      return count > LIMIT ? "limited" : "ok";
+    } catch (error) {
+      console.error(
+        "Shared contact rate limiter unavailable; using in-memory fallback:",
+        error
+      );
+    }
+  }
+
+  // Works in both development and production.
+  // This avoids making Upstash a mandatory dependency.
+  return checkMemoryRateLimit(key);
 }
 
 // Send enquiry notification through Resend.
@@ -172,22 +180,25 @@ async function notifyByEmail(input: {
   ].join("\n");
 
   try {
-    const response = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        from,
-        to: [to],
-        reply_to: input.email,
-        subject: `Website enquiry — ${input.topic}`,
-        text,
-      }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(10000),
-    });
+    const response = await fetch(
+      "https://api.resend.com/emails",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from,
+          to: [to],
+          reply_to: input.email,
+          subject: `Website enquiry — ${input.topic}`,
+          text,
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
+      }
+    );
 
     if (!response.ok) {
       console.error(
@@ -231,7 +242,11 @@ export async function POST(request: Request) {
     }
 
     // Validate content type.
-    if (!request.headers.get("content-type")?.includes("application/json")) {
+    if (
+      !request.headers
+        .get("content-type")
+        ?.includes("application/json")
+    ) {
       return NextResponse.json(
         { error: "Expected a JSON request." },
         { status: 415 }
@@ -269,16 +284,6 @@ export async function POST(request: Request) {
       );
     }
 
-    if (rateLimit === "unavailable") {
-      return NextResponse.json(
-        {
-          error:
-            "The enquiry service is temporarily unavailable. Please try again later.",
-        },
-        { status: 503 }
-      );
-    }
-
     // Sanitize inputs.
     const name = clean(body?.name, MAX.name);
     const email = clean(body?.email, MAX.email).toLowerCase();
@@ -286,7 +291,8 @@ export async function POST(request: Request) {
     const topic = clean(body?.topic, MAX.topic);
     const details = clean(body?.details, MAX.details);
     const timeline =
-      clean(body?.timeline, MAX.timeline) || "No fixed timeline";
+      clean(body?.timeline, MAX.timeline) ||
+      "No fixed timeline";
 
     // Validate required fields.
     if (
@@ -351,7 +357,10 @@ export async function POST(request: Request) {
       );
     }
 
-    console.log("Contact enquiry saved successfully:", enquiryId);
+    console.log(
+      "Contact enquiry saved successfully:",
+      enquiryId
+    );
 
     // Send email notification after successful database storage.
     const notification = await notifyByEmail({
