@@ -15,7 +15,7 @@ const MAX = {
 };
 
 const WINDOW_MS = 15 * 60 * 1000;
-const LIMIT = 5;
+const LIMIT = 10;
 
 const clean = (value: unknown, limit: number) =>
   typeof value === "string" ? value.trim().slice(0, limit) : "";
